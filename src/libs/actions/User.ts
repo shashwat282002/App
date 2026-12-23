@@ -2006,6 +2006,16 @@ function updateIsVerifiedValidateActionCode(isVerifiedValidateActionCode: boolea
     });
 }
 
+/**
+ * Drops rules already queued for deletion and strips pending/error state from surviving rules so a subsequent
+ * SetPersonalExpenseRules request never resurrects an earlier offline deletion or re-applies stale pending flags.
+ */
+function getConfirmedExpenseRules(rules: ExpenseRule[]): ExpenseRule[] {
+    return rules
+        .filter((rule) => rule.pendingAction !== CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE)
+        .map(({pendingAction: _pendingAction, errors: _errors, ...rule}) => rule);
+}
+
 function deleteExpenseRules(expenseRules: ExpenseRule[], selectedRuleKeys: string[], getKeyForRule: (rule: ExpenseRule) => string) {
     if (selectedRuleKeys.length === 0) {
         return;
@@ -2024,8 +2034,8 @@ function deleteExpenseRules(expenseRules: ExpenseRule[], selectedRuleKeys: strin
         return rule;
     });
 
-    const successRules = expenseRules.filter((rule, index) => !isRuleSelected(rule, index));
-    const rulesForAPI = successRules.map(({pendingAction, errors, ...rule}) => rule);
+    const successRules = getConfirmedExpenseRules(expenseRules.filter((rule, index) => !isRuleSelected(rule, index)));
+    const rulesForAPI = successRules;
 
     const failureRules = expenseRules.map((rule, index) => {
         if (isRuleSelected(rule, index)) {
@@ -2122,7 +2132,7 @@ function saveExpenseRule(
     if (isEditing) {
         let isUpdated = false;
         optimisticRules = expenseRules.map((rule) => {
-            if (!isUpdated && getKeyForRule(rule) === existingRuleKey) {
+            if (!isUpdated && rule.pendingAction !== CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE && getKeyForRule(rule) === existingRuleKey) {
                 isUpdated = true;
                 return ruleWithPendingAction;
             }
@@ -2130,29 +2140,29 @@ function saveExpenseRule(
         });
 
         isUpdated = false;
-        successRules = expenseRules.map((rule) => {
-            if (!isUpdated && getKeyForRule(rule) === existingRuleKey) {
-                isUpdated = true;
-                return ruleForSuccess;
-            }
-            return rule;
-        });
+        successRules = getConfirmedExpenseRules(
+            expenseRules.map((rule) => {
+                if (!isUpdated && rule.pendingAction !== CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE && getKeyForRule(rule) === existingRuleKey) {
+                    isUpdated = true;
+                    return ruleForSuccess;
+                }
+                return rule;
+            }),
+        );
 
         failureRules = expenseRules.map((rule) => {
-            if (getKeyForRule(rule) === existingRuleKey) {
+            if (rule.pendingAction !== CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE && getKeyForRule(rule) === existingRuleKey) {
                 return {...rule, pendingAction: null, errors: ErrorUtils.getMicroSecondOnyxErrorWithTranslationKey('common.genericErrorMessage')};
             }
             return rule;
         });
     } else {
         optimisticRules = [...expenseRules, ruleWithPendingAction];
-        successRules = [...expenseRules, ruleForSuccess];
+        successRules = getConfirmedExpenseRules([...expenseRules, ruleForSuccess]);
         failureRules = expenseRules;
     }
 
-    const rulesForAPI = successRules
-        .filter((rule) => rule.pendingAction !== CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE)
-        .map(({pendingAction: _pendingAction, errors: _errors, ...rule}) => rule);
+    const rulesForAPI = successRules;
 
     const parameters: SetPersonalExpenseRulesParams = {
         value: JSON.stringify(rulesForAPI),

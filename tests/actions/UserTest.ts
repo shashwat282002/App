@@ -5,6 +5,7 @@ import {READ_COMMANDS, SIDE_EFFECT_REQUEST_COMMANDS, WRITE_COMMANDS} from '@libs
 import {openClassicSignOutAfter} from '@libs/ClassicSignIn';
 import DateUtils from '@libs/DateUtils';
 import {getLatestErrorField} from '@libs/ErrorUtils';
+import {getKeyForRule} from '@libs/ExpenseRuleUtils';
 import Log from '@libs/Log';
 import Navigation from '@libs/Navigation/Navigation';
 import * as SequentialQueue from '@libs/Network/SequentialQueue';
@@ -18,7 +19,7 @@ import Visibility from '@libs/Visibility';
 import CONFIG from '@src/CONFIG';
 import CONST from '@src/CONST';
 import ONYXKEYS from '@src/ONYXKEYS';
-import type {NewLogin} from '@src/types/onyx';
+import type {ExpenseRule, NewLogin} from '@src/types/onyx';
 import type {OnyxServerUpdate} from '@src/types/onyx/OnyxUpdatesFromServer';
 
 import {CONST as COMMON_CONST} from 'expensify-common';
@@ -1822,6 +1823,148 @@ describe('actions/User', () => {
             // Then the deleted action ends the check quietly: the sound depends only on the actions before it, and no parse error is logged
             expect(jest.mocked(playSound).mock.calls).toEqual(expectedSoundCalls);
             expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('play a sound'));
+        });
+    });
+
+    describe('deleteExpenseRules and saveExpenseRule offline sequencing', () => {
+        it('does not send or keep already pending-delete rules when deleting another rule offline', () => {
+            // Given three rules where the first rule was already deleted offline and the second is now being deleted offline
+            const ruleA: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Meals', pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE};
+            const ruleB: ExpenseRule = {merchantToMatch: 'Uber', category: 'Travel'};
+            const ruleC: ExpenseRule = {merchantToMatch: 'Lyft', category: 'Travel'};
+            const expenseRules = [ruleA, ruleB, ruleC];
+
+            // When the user deletes the second rule while still offline
+            UserActions.deleteExpenseRules(expenseRules, [`${getKeyForRule(ruleB)}-1`], getKeyForRule);
+
+            // Then the API payload and successData contain only the remaining active rule, not the previously deleted rule
+            expect(mockAPI.write).toHaveBeenCalledTimes(1);
+            expect(mockAPI.write).toHaveBeenCalledWith(
+                WRITE_COMMANDS.SET_PERSONAL_EXPENSE_RULES,
+                {
+                    value: JSON.stringify([{merchantToMatch: 'Lyft', category: 'Travel'}]),
+                    shouldUpdateMatchingTransactions: false,
+                    ruleToApply: '',
+                },
+                expect.objectContaining({
+                    optimisticData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [ruleA, {...ruleB, pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE}, ruleC],
+                        },
+                    ],
+                    successData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [{merchantToMatch: 'Lyft', category: 'Travel'}],
+                        },
+                    ],
+                }),
+            );
+        });
+
+        it('sends an empty rule list when deleting the last active rule while another is already pending deletion', () => {
+            // Given two rules where the first was already deleted offline and the second is the last active rule
+            const ruleA: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Meals', pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE};
+            const ruleB: ExpenseRule = {merchantToMatch: 'Uber', category: 'Travel'};
+
+            // When the user deletes the second rule while still offline
+            UserActions.deleteExpenseRules([ruleA, ruleB], [`${getKeyForRule(ruleB)}-1`], getKeyForRule);
+
+            // Then the server receives an empty list and successData clears the rules list
+            expect(mockAPI.write).toHaveBeenCalledTimes(1);
+            expect(mockAPI.write).toHaveBeenCalledWith(
+                WRITE_COMMANDS.SET_PERSONAL_EXPENSE_RULES,
+                {
+                    value: JSON.stringify([]),
+                    shouldUpdateMatchingTransactions: false,
+                    ruleToApply: '',
+                },
+                expect.objectContaining({
+                    successData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [],
+                        },
+                    ],
+                }),
+            );
+        });
+
+        it('excludes pending-delete rules and clears stale pending actions from successData when saving another rule offline', () => {
+            // Given one rule pending deletion offline and one rule pending creation offline
+            const pendingDeleteRule: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Meals', pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE};
+            const pendingAddRule: ExpenseRule = {merchantToMatch: 'Uber', category: 'Travel', pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.ADD};
+            const newRule: ExpenseRule = {merchantToMatch: 'Lyft', category: 'Travel'};
+
+            // When the user creates a new rule while still offline
+            UserActions.saveExpenseRule([pendingDeleteRule, pendingAddRule], newRule, undefined, getKeyForRule);
+
+            // Then the server receives only the surviving rules and successData drops the deleted rule and clears stale pending states
+            expect(mockAPI.write).toHaveBeenCalledTimes(1);
+            expect(mockAPI.write).toHaveBeenCalledWith(
+                WRITE_COMMANDS.SET_PERSONAL_EXPENSE_RULES,
+                {
+                    value: JSON.stringify([
+                        {merchantToMatch: 'Uber', category: 'Travel'},
+                        {merchantToMatch: 'Lyft', category: 'Travel'},
+                    ]),
+                    shouldUpdateMatchingTransactions: false,
+                    ruleToApply: '',
+                },
+                expect.objectContaining({
+                    successData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [
+                                {merchantToMatch: 'Uber', category: 'Travel'},
+                                {merchantToMatch: 'Lyft', category: 'Travel'},
+                            ],
+                        },
+                    ],
+                }),
+            );
+        });
+
+        it('edits the active duplicate rule rather than a pending-delete copy when editing offline', () => {
+            // Given two identical rules where the first is pending deletion offline and the second is active
+            const deletedCopy: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Meals', pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.DELETE};
+            const activeCopy: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Meals'};
+            const editedRule: ExpenseRule = {merchantToMatch: 'Starbucks', category: 'Coffee'};
+
+            // When the user edits the active rule while offline
+            UserActions.saveExpenseRule([deletedCopy, activeCopy], editedRule, getKeyForRule(activeCopy), getKeyForRule);
+
+            // Then the pending-delete copy stays marked for deletion in optimisticData and only the edited rule survives in API and successData
+            expect(mockAPI.write).toHaveBeenCalledTimes(1);
+            expect(mockAPI.write).toHaveBeenCalledWith(
+                WRITE_COMMANDS.SET_PERSONAL_EXPENSE_RULES,
+                {
+                    value: JSON.stringify([editedRule]),
+                    shouldUpdateMatchingTransactions: false,
+                    ruleToApply: '',
+                },
+                expect.objectContaining({
+                    optimisticData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [deletedCopy, {...editedRule, pendingAction: CONST.RED_BRICK_ROAD_PENDING_ACTION.UPDATE}],
+                        },
+                    ],
+                    successData: [
+                        {
+                            onyxMethod: Onyx.METHOD.SET,
+                            key: ONYXKEYS.NVP_EXPENSE_RULES,
+                            value: [editedRule],
+                        },
+                    ],
+                }),
+            );
         });
     });
 });
